@@ -1,15 +1,41 @@
 'use client'
 
-import { useEffect, useRef, useCallback } from 'react'
-import type { Map as MapboxMap, LngLatBounds, GeoJSONSource } from 'mapbox-gl'
+import { useEffect, useRef, useCallback, useState } from 'react'
+import type { Map as MapboxMap, LngLatBounds, GeoJSONSource, LngLatLike } from 'mapbox-gl'
 import { Trail, UserLocation, TrailGeometry } from '@/types/trail'
+import { FilterState } from '@/components/FilterPanel'
 
-export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: (loading: boolean) => void) {
+export function useTrailMap(
+  userLocation: UserLocation | null,
+  onLoadingChange: (loading: boolean) => void,
+  filters: FilterState
+) {
   const mapContainer = useRef<HTMLDivElement>(null)
   const map = useRef<MapboxMap | null>(null)
   const reloadTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const isReloadingRef = useRef(false)
-  const highlightedTrailIdRef = useRef<number | null>(null)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const mapboxglRef = useRef<any>(null)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const markerRef = useRef<any>(null)
+  const userLocationRef = useRef(userLocation)
+  
+  const [selectedTrail, setSelectedTrail] = useState<Trail | null>(null)
+  const [trailCount, setTrailCount] = useState(0)
+  const [rawTrails, setRawTrails] = useState<Trail[]>([])
+  const [allVisibleTrails, setAllVisibleTrails] = useState<Trail[]>([])
+  const [lengthRange, setLengthRange] = useState({ min: 0, max: 50 })
+  const [is3D, setIs3D] = useState(true)
+  const allVisibleTrailsRef = useRef<Trail[]>([])
+
+  // Keep refs in sync with latest values
+  useEffect(() => {
+    allVisibleTrailsRef.current = allVisibleTrails
+  }, [allVisibleTrails])
+
+  useEffect(() => {
+    userLocationRef.current = userLocation
+  }, [userLocation])
 
   const getTrails = useCallback(async (bounds?: LngLatBounds): Promise<Trail[]> => {
     onLoadingChange(true)
@@ -45,9 +71,27 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
     const currentBounds = map.current.getBounds() || undefined
     const trailsData = await getTrails(currentBounds)
 
-    if (!map.current) return
+    setRawTrails(trailsData)
+    onLoadingChange(false)
+    isReloadingRef.current = false
+  }, [getTrails, onLoadingChange])
 
-    const features = trailsData.map((trail: Trail) => {
+  // Reactive Filtering and Map Updates
+  useEffect(() => {
+    if (!map.current || !map.current.getSource('trails')) return
+
+    const filteredTrails = rawTrails.filter(trail => {
+      const len = trail.length || 0
+      if (len < filters.minLength) return false
+      // If max is 50, it means 50+, so don't filter out longer trails
+      if (filters.maxLength < 50 && len > filters.maxLength) return false
+      return true
+    })
+
+    setTrailCount(filteredTrails.length)
+    setAllVisibleTrails(filteredTrails)
+
+    const features = filteredTrails.map((trail: Trail) => {
       let geometry: TrailGeometry
       if (typeof trail.geometry === 'string') {
         try {
@@ -59,119 +103,68 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
       } else {
         geometry = trail.geometry as TrailGeometry
       }
-      if (!geometry || !geometry.coordinates) {
-        console.warn('Trail has no valid geometry:', trail.id, trail.name)
-        return null
-      }
+      if (!geometry || !geometry.coordinates) return null
+      
       return {
         type: 'Feature' as const,
         properties: {
           id: trail.id,
           name: trail.name,
-          length: trail.length || 0,
-          elevation: trail.elevation,
-          trailType: trail.trailType,
-          surface: trail.surface,
-          condition: trail.condition
+          length: trail.length || 0
         },
-        geometry: geometry
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        geometry: geometry as any
       }
-    }).filter((feature): feature is NonNullable<typeof feature> => feature !== null)
+    }).filter(f => f !== null)
 
-    const geojsonData: GeoJSON.FeatureCollection = {
-      type: 'FeatureCollection',
-      features: features as GeoJSON.Feature[]
+    const geojsonData = {
+      type: 'FeatureCollection' as const,
+      features
     }
 
-    if (map.current.getSource('trails')) {
-      map.current.setPaintProperty('trails-highlight', 'line-opacity', 0)
-      map.current.setFilter('trails-highlight', null)
+    const source = map.current.getSource('trails') as GeoJSONSource
+    source.setData(geojsonData)
 
-      const source = map.current.getSource('trails') as GeoJSONSource
-      source.setData(geojsonData)
-
-      if (highlightedTrailIdRef.current !== null) {
-        map.current.setFilter('trails-highlight', ['==', ['get', 'id'], highlightedTrailIdRef.current])
-        map.current.setPaintProperty('trails-highlight', 'line-opacity', 1)
+    // Calculate min/max length for dynamic legend
+    if (filteredTrails.length > 0) {
+      let min = Infinity
+      let max = -Infinity
+      filteredTrails.forEach(t => {
+        const len = t.length || 0
+        if (len < min) min = len
+        if (len > max) max = len
+      })
+      
+      // Handle edge cases (e.g. all same length)
+      if (min === max) {
+        max = min + 0.1
       }
+      if (min === Infinity) {
+        min = 0
+        max = 10
+      }
+
+      setLengthRange({ min, max })
+
+      const mid = (min + max) / 2
+      map.current.setPaintProperty('trails', 'line-color', [
+        'interpolate', ['linear'], ['coalesce', ['get', 'length'], 0],
+        min, '#4ade80',                  // Green
+        min + (max - min) * 0.33, '#facc15', // Yellow
+        min + (max - min) * 0.67, '#f97316', // Orange
+        max, '#ef4444'                   // Red
+      ])
+    }
+
+    // Preserve highlight if it exists
+    if (selectedTrail) {
+      map.current.setFilter('trails-highlight', ['==', ['get', 'id'], selectedTrail.id])
+      map.current.setPaintProperty('trails-highlight', 'line-opacity', 1)
     } else {
-      map.current.addSource('trails', { type: 'geojson', data: geojsonData })
-
-      map.current.addLayer({
-        id: 'trails-click-target',
-        type: 'line',
-        source: 'trails',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: { 'line-color': 'transparent', 'line-width': 8 }
-      })
-
-      map.current.addLayer({
-        id: 'trails',
-        type: 'line',
-        source: 'trails',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': [
-            'interpolate', ['linear'], ['coalesce', ['get', 'length'], 0],
-            1, '#00ff00', 25, '#ffa500', 50, '#ff0000'
-          ],
-          'line-width': 2
-        }
-      })
-
-      map.current.addLayer({
-        id: 'trails-highlight',
-        type: 'line',
-        source: 'trails',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: { 'line-color': '#ffff00', 'line-width': 4, 'line-opacity': 0 }
-      })
-
-      map.current.on('mouseenter', 'trails-click-target', () => {
-        if (map.current) map.current.getCanvas().style.cursor = 'pointer'
-      })
-
-      map.current.on('mouseleave', 'trails-click-target', () => {
-        if (map.current) map.current.getCanvas().style.cursor = ''
-      })
-
-      map.current.on('click', 'trails-click-target', (e) => {
-        if (!map.current) return
-        const clickedFeatures = map.current.queryRenderedFeatures(e.point, { layers: ['trails-click-target'] })
-        if (clickedFeatures.length > 0) {
-          const properties = clickedFeatures[0].properties
-          if (!properties || typeof properties.id !== 'number') return
-          const trailId = Number(properties.id)
-          if (isNaN(trailId)) return
-          highlightedTrailIdRef.current = trailId
-          map.current.setFilter('trails-highlight', ['==', ['get', 'id'], trailId])
-          map.current.setPaintProperty('trails-highlight', 'line-opacity', 1)
-          const popupContent = `
-            <h3>${properties.name || 'Unnamed Trail'}</h3>
-            <p><strong>Length:</strong> ${properties.length?.toFixed(1) || 'N/A'} miles</p>
-            <p><strong>Surface:</strong> ${properties.surface || 'N/A'}</p>
-          `
-          import('mapbox-gl').then(({ default: mapboxgl }) => {
-            if (!map.current) return
-            new mapboxgl.Popup().setLngLat(e.lngLat).setHTML(popupContent).addTo(map.current)
-          })
-        }
-      })
-
-      map.current.on('click', (e) => {
-        if (!map.current) return
-        const clickedFeatures = map.current.queryRenderedFeatures(e.point, { layers: ['trails-click-target'] })
-        if (clickedFeatures.length === 0) {
-          map.current.setFilter('trails-highlight', null)
-          map.current.setPaintProperty('trails-highlight', 'line-opacity', 0)
-          highlightedTrailIdRef.current = null
-        }
-      })
+      map.current.setPaintProperty('trails-highlight', 'line-opacity', 0)
     }
+  }, [rawTrails, filters, selectedTrail])
 
-    onLoadingChange(false)
-    isReloadingRef.current = false
-  }, [getTrails, onLoadingChange])
 
   const debouncedReloadTrails = useCallback(() => {
     if (reloadTimeoutRef.current) clearTimeout(reloadTimeoutRef.current)
@@ -186,12 +179,12 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
     import('mapbox-gl').then(({ default: mapboxgl }) => {
       if (cancelled || !mapContainer.current) return
 
+      mapboxglRef.current = mapboxgl
       mapboxgl.accessToken = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN || ''
 
-      const initialCenter = userLocation
-        ? [userLocation.lng, userLocation.lat] as [number, number]
-        : [-121.7596, 46.8523] as [number, number]
-      const initialZoom = userLocation ? 12 : 10
+      const initialCenter: [number, number] = [-121.3150, 47.0676]
+      const initialZoom = 7.59
+      const waBounds: [number, number, number, number] = [-125.0, 44.5, -116.0, 50.0]
 
       map.current = new mapboxgl.Map({
         container: mapContainer.current,
@@ -200,69 +193,20 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
         zoom: initialZoom,
         pitch: 45,
         bearing: 0,
-        minZoom: 10
+        minZoom: 6,
+        maxBounds: waBounds,
+        antialias: true,
+        pitchWithRotate: true
       })
-
-      if (userLocation) {
-        new mapboxgl.Marker()
-          .setLngLat([userLocation.lng, userLocation.lat])
-          .addTo(map.current)
-
-        map.current.flyTo({ center: [userLocation.lng, userLocation.lat], zoom: 12, duration: 1000 })
-      }
 
       map.current.on('load', async () => {
         try {
-          const currentBounds = map.current?.getBounds() || undefined
-          const trailsData = await getTrails(currentBounds)
           if (!map.current) return
 
-          const features = trailsData.map((trail: Trail) => {
-            let geometry: TrailGeometry
-            if (typeof trail.geometry === 'string') {
-              try {
-                geometry = JSON.parse(trail.geometry) as TrailGeometry
-              } catch (e) {
-                console.error('Error parsing geometry for trail:', trail.id, e)
-                return null
-              }
-            } else {
-              geometry = trail.geometry as TrailGeometry
-            }
-            if (!geometry || !geometry.coordinates) {
-              console.warn('Trail has no valid geometry:', trail.id, trail.name)
-              return null
-            }
-            return {
-              type: 'Feature' as const,
-              properties: {
-                id: trail.id,
-                name: trail.name,
-                length: trail.length || 0,
-                elevation: trail.elevation,
-                trailType: trail.trailType,
-                surface: trail.surface,
-                condition: trail.condition
-              },
-              geometry: geometry
-            }
-          }).filter((feature): feature is NonNullable<typeof feature> => feature !== null)
+          setTrailCount(0)
+          setAllVisibleTrails([])
 
-          const geojsonData: GeoJSON.FeatureCollection = {
-            type: 'FeatureCollection',
-            features: features as GeoJSON.Feature[]
-          }
-
-          map.current.addSource('trails', { type: 'geojson', data: geojsonData })
-
-          map.current.addSource('test-line', {
-            type: 'geojson',
-            data: {
-              type: 'Feature', properties: {},
-              geometry: { type: 'LineString', coordinates: [[-121.7596, 46.8523], [-121.7596, 46.8623]] }
-            }
-          })
-          map.current.addLayer({ id: 'test-line', type: 'line', source: 'test-line', paint: { 'line-color': '#ff0000', 'line-width': 3 } })
+          map.current.addSource('trails', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
 
           map.current.addLayer({
             id: 'trails-click-target',
@@ -272,15 +216,37 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
           })
 
           map.current.addLayer({
+            id: 'trails-casing',
+            type: 'line', source: 'trails',
+            layout: { 'line-join': 'round', 'line-cap': 'round' },
+            paint: {
+              'line-color': '#ffffff',
+              'line-width': [
+                'interpolate', ['linear'], ['zoom'],
+                8, 2,
+                12, 4.5,
+                16, 9
+              ],
+              'line-opacity': 0.8,
+              'line-blur': 0.5
+            }
+          })
+
+          map.current.addLayer({
             id: 'trails',
             type: 'line', source: 'trails',
             layout: { 'line-join': 'round', 'line-cap': 'round' },
             paint: {
               'line-color': [
                 'interpolate', ['linear'], ['coalesce', ['get', 'length'], 0],
-                1, '#00ff00', 25, '#ffa500', 50, '#ff0000'
+                1, '#4ade80', 17, '#facc15', 34, '#f97316', 50, '#ef4444'
               ],
-              'line-width': 2
+              'line-width': [
+                'interpolate', ['linear'], ['zoom'],
+                8, 1,
+                12, 2.5,
+                16, 6
+              ]
             }
           })
 
@@ -288,7 +254,16 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
             id: 'trails-highlight',
             type: 'line', source: 'trails',
             layout: { 'line-join': 'round', 'line-cap': 'round' },
-            paint: { 'line-color': '#ffff00', 'line-width': 4, 'line-opacity': 0 }
+            paint: { 
+              'line-color': '#ffff00', 
+              'line-width': [
+                'interpolate', ['linear'], ['zoom'],
+                8, 3,
+                12, 6,
+                16, 12
+              ], 
+              'line-opacity': 0 
+            }
           })
 
           map.current.on('mouseenter', 'trails-click-target', () => {
@@ -305,16 +280,12 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
               const properties = clickedFeatures[0].properties
               if (!properties || typeof properties.id !== 'number') return
               const trailId = Number(properties.id)
-              if (isNaN(trailId)) return
-              highlightedTrailIdRef.current = trailId
-              map.current.setFilter('trails-highlight', ['==', ['get', 'id'], trailId])
-              map.current.setPaintProperty('trails-highlight', 'line-opacity', 1)
-              const popupContent = `
-                <h3>${properties.name || 'Unnamed Trail'}</h3>
-                <p><strong>Length:</strong> ${properties.length?.toFixed(1) || 'N/A'} miles</p>
-                <p><strong>Surface:</strong> ${properties.surface || 'N/A'}</p>
-              `
-              new mapboxgl.Popup().setLngLat(e.lngLat).setHTML(popupContent).addTo(map.current)
+              const trail = allVisibleTrailsRef.current.find(t => t.id === trailId)
+              if (trail) {
+                setSelectedTrail(trail)
+                map.current.setFilter('trails-highlight', ['==', ['get', 'id'], trailId])
+                map.current.setPaintProperty('trails-highlight', 'line-opacity', 1)
+              }
             }
           })
 
@@ -324,29 +295,118 @@ export function useTrailMap(userLocation: UserLocation | null, onLoadingChange: 
             if (clickedFeatures.length === 0) {
               map.current.setFilter('trails-highlight', null)
               map.current.setPaintProperty('trails-highlight', 'line-opacity', 0)
-              highlightedTrailIdRef.current = null
+              setSelectedTrail(null)
             }
           })
 
-          map.current.on('moveend', debouncedReloadTrails)
+          map.current.on('moveend', () => {
+            if (!map.current) return
+            const center = map.current.getCenter()
+            const zoom = map.current.getZoom()
+            const pitch = map.current.getPitch()
+            const bearing = map.current.getBearing()
+            
+            setIs3D(pitch > 10)
+            
+            console.log(`Camera: Center [${center.lng.toFixed(4)}, ${center.lat.toFixed(4)}], Zoom ${zoom.toFixed(2)}, Pitch ${pitch.toFixed(0)}, Bearing ${bearing.toFixed(0)}`)
+            debouncedReloadTrails()
+          })
           map.current.on('zoomend', debouncedReloadTrails)
 
-          onLoadingChange(false)
+          // Add user location marker if already available
+          if (userLocationRef.current) {
+            markerRef.current = new mapboxgl.Marker()
+              .setLngLat([userLocationRef.current.lng, userLocationRef.current.lat])
+              .addTo(map.current)
+          }
+
+          // Initial data load
+          reloadTrails()
         } catch (error) {
-          console.error('Error loading trails:', error)
+          console.error('Error initializing map:', error)
         }
       })
     })
 
     return () => {
       cancelled = true
+      markerRef.current = null
       if (map.current) {
         map.current.remove()
         map.current = null
       }
       if (reloadTimeoutRef.current) clearTimeout(reloadTimeoutRef.current)
     }
-  }, [userLocation, onLoadingChange, debouncedReloadTrails, getTrails])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onLoadingChange, debouncedReloadTrails, reloadTrails])
 
-  return { mapContainer }
+  // Update marker when user location changes without reinitializing the map
+  useEffect(() => {
+    if (!map.current || !mapboxglRef.current) return
+    if (!userLocation) {
+      markerRef.current?.remove()
+      markerRef.current = null
+      return
+    }
+    if (markerRef.current) {
+      markerRef.current.setLngLat([userLocation.lng, userLocation.lat])
+    } else if (map.current.loaded()) {
+      markerRef.current = new mapboxglRef.current.Marker()
+        .setLngLat([userLocation.lng, userLocation.lat])
+        .addTo(map.current)
+    }
+  }, [userLocation])
+
+  const flyToTrail = useCallback((trail: Trail) => {
+    if (!map.current) return
+    
+    let geometry: TrailGeometry
+    if (typeof trail.geometry === 'string') {
+      try {
+        geometry = JSON.parse(trail.geometry) as TrailGeometry
+      } catch (e) {
+        console.error('Error parsing geometry for flyTo:', e)
+        return
+      }
+    } else {
+      geometry = trail.geometry as TrailGeometry
+    }
+
+    if (!geometry || !geometry.coordinates) return
+
+    let center: LngLatLike
+    if (geometry.type === 'LineString') {
+      center = (geometry.coordinates as number[][])[0] as [number, number]
+    } else {
+      center = (geometry.coordinates as number[][][])[0][0] as [number, number]
+    }
+    map.current.flyTo({ center, zoom: 14, duration: 2000 })
+    setSelectedTrail(trail)
+  }, [])
+
+
+  const centerOnUser = useCallback(() => {
+    if (!map.current || !userLocation) return
+    map.current.flyTo({ center: [userLocation.lng, userLocation.lat], zoom: 12, duration: 1000 })
+  }, [userLocation])
+
+  const toggle3D = useCallback(() => {
+    if (!map.current) return
+    const currentPitch = map.current.getPitch()
+    const nextPitch = currentPitch > 10 ? 0 : 45
+    map.current.easeTo({ pitch: nextPitch, duration: 1000 })
+    setIs3D(nextPitch > 10)
+  }, [])
+
+  const zoomIn = useCallback(() => {
+    if (!map.current) return
+    map.current.zoomIn()
+  }, [])
+
+  const zoomOut = useCallback(() => {
+    if (!map.current) return
+    map.current.zoomOut()
+  }, [])
+
+  return { mapContainer, selectedTrail, setSelectedTrail, trailCount, allVisibleTrails, lengthRange, is3D, toggle3D, flyToTrail, centerOnUser, zoomIn, zoomOut }
 }

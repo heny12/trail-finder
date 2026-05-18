@@ -1,36 +1,82 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Trail Finder
 
-## Getting Started
+Interactive map of Washington State trails. Trails are color-coded by length and support click-to-highlight with popup details.
 
-First, run the development server:
+## Architecture
+
+- **Next.js 15** (App Router, Turbopack in dev)
+- **Mapbox GL JS** for map rendering with 3D terrain
+- **rbush** R-tree for in-memory spatial indexing (no database)
+- Trail data is preprocessed from a GeoJSON source file into a compact JSON index at build time
+
+## Prerequisites
+
+- Node.js 22+
+- A Mapbox access token
+- `data/wa_trails.geojson` — Washington State trail data (not committed; see Data section below)
+
+## Setup
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Create a `.env.local` file:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```
+NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN=pk.your_token_here
+NEXT_PUBLIC_FIREBASE_API_KEY=AIza_your_token_here
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Running locally
 
-## Learn More
+```bash
+./dev.sh
+```
 
-To learn more about Next.js, take a look at the following resources:
+This preprocesses trail data (if not already done) then starts the Next.js dev server at http://localhost:3000.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+To force reprocessing:
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+```bash
+npm run preprocess-trails
+npm run dev
+```
 
-## Deploy on Vercel
+## Trail data
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Place your source GeoJSON at `data/wa_trails.geojson`. The preprocessing script reads this file and outputs `data/processed_trails.json`, which is what the app serves at runtime.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+To regenerate the processed data after updating the source:
+
+```bash
+node scripts/preprocess-trails.js
+```
+
+The script:
+- Groups all trail segments by name, merging segments with the same name into a single `MultiLineString`
+- Applies a small `NAME_VARIANTS` map for trails that appear under different names in the source data (e.g. "Pacific Crest Trail" variants → "Pacific Crest National Scenic Trail")
+- Computes a bounding box per trail for spatial indexing
+
+Current output: ~6,200 distinct trails from ~22,000 source features.
+
+## Deploying to GCP
+
+Requires the `gcloud` CLI authenticated to the `henry-personal-projects` project.
+
+Create a `.env.prod.local` file with production environment variables:
+
+```
+NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN=pk.your_production_token_here
+NEXT_PUBLIC_FIREBASE_API_KEY=AIza_your_production_token_here
+```
+
+Then deploy:
+
+```bash
+./deploy.sh
+```
+
+This copies `.env.prod.local` → `.env` (so `NEXT_PUBLIC_*` vars are embedded at build time), then deploys to Cloud Run via `gcloud run deploy`. Cloud Build runs `npm run build` inside the container, which preprocesses trails and runs `next build`, baking the processed trail data into the image.
+
+Service: `trail-finder`, region: `us-central1`, project: `henry-personal-projects`.

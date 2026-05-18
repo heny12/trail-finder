@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 export function register() {
   if (typeof global !== 'undefined' && typeof localStorage !== 'undefined') {
     // Node 25 compatibility: localStorage exists but might be missing methods

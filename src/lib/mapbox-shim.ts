@@ -1,4 +1,5 @@
-export default {};
+const mapboxShim = {};
+export default mapboxShim;
 export const Map = {};
 export const LngLatBounds = {};
 export const GeoJSONSource = {};

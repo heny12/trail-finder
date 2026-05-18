@@ -4,8 +4,8 @@ export interface UserLocation {
 }
 
 export interface TrailGeometry {
-  type: string
-  coordinates: number[][]
+  type: 'Point' | 'LineString' | 'MultiLineString' | 'Polygon' | 'MultiPolygon'
+  coordinates: number[] | number[][] | number[][][]
 }
 
 export interface Trail {
